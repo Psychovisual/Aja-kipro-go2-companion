@@ -67,6 +67,17 @@ class AjaKiProInstance extends InstanceBase {
 	async configUpdated(config) {
 		this.config = config
 
+		// reset Ki Pro GO tolerance state
+		this.waiting = false
+		this.pollFailures = 0
+		this.quietReconnects = 0
+		this.paramGetFailures = {}
+		this.paramGetDisabled = {}
+		this.paramGetInFlight = {}
+		this.lastTimecodeUpdate = 0
+		this.timecodeParam = ''
+		this.eventPollDisabled = false
+
 		this.initActions()
 		this.initFeedbacks()
 		this.initVariables()

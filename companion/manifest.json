@@ -13,7 +13,7 @@
 			"email": "murphytodd4@gmail.com"
 		},
 		{
-			"name": "Per Røine",
+			"name": "Per R\u00f8ine",
 			"email": "per.roine@gmail.com"
 		},
 		{
@@ -29,6 +29,6 @@
 		"entrypoint": "../index.js"
 	},
 	"manufacturer": "AJA",
-	"products": ["Ki Pro", "Ki Pro Ultra"],
+	"products": ["Ki Pro", "Ki Pro Ultra", "Ki Pro GO", "Ki Pro GO2"],
 	"keywords": ["Recording"]
 }

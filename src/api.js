@@ -27,7 +27,7 @@ module.exports = {
 					this.doConnect()
 				}
 			}.bind(this),
-			timeout
+			timeout,
 		)
 	},
 
@@ -55,7 +55,7 @@ module.exports = {
 			function () {
 				this.doRequestUpdate()
 			}.bind(this),
-			refreshRate
+			refreshRate,
 		)
 	},
 
@@ -82,30 +82,80 @@ module.exports = {
 				},
 			}
 
-			let client = new Client()
+			let client = this.newClient('auth')
 
 			client
 				.post(
 					'http://' + this.config.host + '/authenticator/login',
 					args,
 					function (data, response) {
-						this.handleReply(null, { data: data, response: response })
-					}.bind(this)
+						this.handleReply(null, { data: data, response: response }, 'auth')
+					}.bind(this),
 				)
 				.on(
 					'error',
 					function (error) {
-						this.handleReply(true, { error: error })
-					}.bind(this)
+						this.handleReply(true, { error: error }, 'auth')
+					}.bind(this),
 				)
 		}
 	},
 
-	handleReply(err, data) {
+	// How many poll failures in a row before the connection is treated as lost
+	// (original module dropped the connection on the first failure)
+	maxPollFailures: 3,
+	// How many failed direct reads of one parameter before it is no longer polled
+	maxParamGetFailures: 3,
+
+	newClient(source, onDone, param = '') {
+		let client = new Client()
+		// parse errors (invalid JSON etc.) are emitted on the Client, not on the request
+		client.on(
+			'error',
+			function (error) {
+				if (onDone) onDone()
+				this.handleReply(true, { error: { code: 'BAD_RESPONSE', message: String(error).slice(0, 120) } }, source, param)
+			}.bind(this),
+		)
+		return client
+	},
+
+	// The unit answered a direct read with no value (e.g. {}): it doesn't have that parameter
+	paramGetEmpty(param) {
+		let f = (this.paramGetFailures[param] || 0) + 1
+		this.paramGetFailures[param] = f
+		if (f >= this.maxParamGetFailures && !this.paramGetDisabled[param]) {
+			this.paramGetDisabled[param] = true
+			this.log('info', param + ' is not available on this unit - no longer reading it')
+		}
+	},
+
+	verboseLog(msg) {
+		if (this.config && this.config.verbose) {
+			this.log('debug', msg)
+		}
+	},
+
+	dropConnection(reason) {
+		this.log('error', 'Connection to KiPro lost: ' + reason)
+		this.updateStatus(InstanceStatus.ConnectionFailure, reason)
+		this.authenticated = false
+		this.authToken = ''
+		this.connectionID = 0
+		this.pollFailures = 0
+		this.stopRequestTimer()
+		this.startConnectTimer()
+		this.waiting = false
+	},
+
+	// source: 'auth' | 'connect' | 'poll' | 'paramget' | 'clips' | 'command'
+	handleReply(err, data, source = 'poll', param = '') {
 		let objJson = {}
 
+		// Work out whether this reply is a failure, and why
+		let failure = null
 		if (err) {
-			if (data['error']['code'] == 'HPE_UNEXPECTED_CONTENT_LENGTH') {
+			if (data['error'] && data['error']['code'] == 'HPE_UNEXPECTED_CONTENT_LENGTH') {
 				this.log('warn', 'Non-compliant header recieved. Polling disabled. See help file for details')
 				this.updateStatus(InstanceStatus.Ok, 'No Polling')
 				this.config.polling = false
@@ -117,58 +167,132 @@ module.exports = {
 				this.stopConnectTimer()
 				this.waiting = false
 				return
-			} else {
-				this.log('error', 'Error connecting to KiPro')
-				this.updateStatus(InstanceStatus.ConnectionFailure, err)
-				this.authenticated = false
-				this.authToken = ''
-				this.connectionID = 0
-				this.stopRequestTimer()
-				this.startConnectTimer()
-				this.waiting = false
-				return
 			}
-		} else {
-			if (data.data) {
-				if (data.response.statusCode === 200) {
-					if (data.data.length) {
-						if (data.data.length > 0) {
-							try {
-								objJson = JSON.parse(data.data.toString())
-								//If connection response
-								if (objJson['connectionid'] != undefined) {
-									this.processConnection(objJson)
-								}
-								//Clips response
-								else if (objJson['clips'] != undefined) {
-									this.processClips(objJson['clips'])
-								}
-								//login Response
-								else if (objJson['login'] !== undefined) {
-									this.processLogin(objJson['login'], data.response.headers)
-								}
-								//Poll response
-								else if (this.config.polling) {
-									//Polling is active so update the variables
-									this.processPollingResponse(objJson)
-								}
-							} catch (error) {}
-						}
+			let e = data && data['error']
+			failure = (e && (e.code || e.message)) || 'request error'
+		} else if (data.response && data.response.statusCode !== 200) {
+			failure = 'HTTP status ' + data.response.statusCode
+		}
+
+		if (failure) {
+			switch (source) {
+				case 'paramget': {
+					// Optional direct parameter reads - a model that doesn't have the parameter
+					// (e.g. Ki Pro GO) must never affect the connection status.
+					if (err && data.error && data.error.code !== 'BAD_RESPONSE') {
+						// network error - unit offline, the poll deals with that
+						return
 					}
-				} else {
-					this.log('error', 'Status ' + data.response.statusCode)
-					this.updateStatus(InstanceStatus.ConnectionFailure, err)
-					this.authenticated = false
-					this.authToken = ''
-					this.connectionID = 0
-					this.stopRequestTimer()
-					this.startConnectTimer()
-					this.waiting = false
+					let f = (this.paramGetFailures[param] || 0) + 1
+					this.paramGetFailures[param] = f
+					this.verboseLog('Reading ' + param + ' failed (' + failure + ')')
+					if (f >= this.maxParamGetFailures && !this.paramGetDisabled[param]) {
+						this.paramGetDisabled[param] = true
+						this.log(
+							'warn',
+							'Reading ' + param + ' keeps failing (' + failure + ') - no longer polling it on this unit',
+						)
+					}
 					return
 				}
+
+				case 'command':
+					// A rejected command (e.g. a parameter this model does not have) is not a lost connection.
+					// If the unit is really unreachable, the poll will notice.
+					this.log('warn', 'Command failed (' + failure + ')')
+					return
+
+				case 'clips':
+					this.log('warn', 'Clip list request failed (' + failure + ')')
+					return
+
+				case 'poll':
+					this.waiting = false
+					this.pollFailures = (this.pollFailures || 0) + 1
+					if (this.pollFailures < this.maxPollFailures) {
+						this.log('warn', 'Poll failed (' + failure + '), ' + this.pollFailures + '/' + this.maxPollFailures)
+						return
+					}
+					if (err && data.error.code !== 'BAD_RESPONSE') {
+						// No answer at all from the unit: it really is unreachable
+						this.dropConnection('poll failed ' + this.pollFailures + 'x (' + failure + ')')
+						return
+					}
+					// The unit answered, it just rejected the event request. It is still reachable,
+					// so re-open the event connection quietly instead of going red.
+					this.pollFailures = 0
+					this.quietReconnects = (this.quietReconnects || 0) + 1
+					if (this.quietReconnects > 2) {
+						this.eventPollDisabled = true
+						this.log(
+							'warn',
+							'This unit keeps rejecting wait_for_config_events (' +
+								failure +
+								'). Event polling stopped; reading timecode/transport state directly instead.',
+						)
+						this.updateStatus(InstanceStatus.Ok, 'Direct polling (no events)')
+						return
+					}
+					this.log('warn', 'Poll rejected (' + failure + '), re-opening event connection')
+					this.connectionID = 0
+					this.stopRequestTimer()
+					this.doConnect()
+					return
+
+				default:
+					// connect / auth failures really mean we're not connected
+					this.dropConnection(source + ' failed (' + failure + ')')
+					return
 			}
+		}
+
+		// Successful reply
+		if (source === 'poll') {
+			this.pollFailures = 0
+			this.quietReconnects = 0
 			this.waiting = false
-			return
+		} else if (source === 'connect' || source === 'auth') {
+			this.waiting = false
+		}
+
+		let body = data.data
+		let hasBody =
+			body && (Buffer.isBuffer(body) || typeof body === 'string' ? body.length > 0 : typeof body === 'object')
+		if (hasBody && (source === 'poll' || source === 'paramget')) {
+			let raw = typeof body === 'object' && !Buffer.isBuffer(body) ? JSON.stringify(body) : body.toString()
+			if (source === 'paramget' || raw.length > 2) {
+				this.verboseLog((source === 'poll' ? 'Events' : param) + ' reply: ' + raw.slice(0, 400))
+			}
+		}
+		if (hasBody) {
+			try {
+				objJson = Buffer.isBuffer(body) || typeof body === 'string' ? JSON.parse(body.toString()) : body
+				//If connection response
+				if (objJson['connectionid'] != undefined) {
+					this.processConnection(objJson)
+				}
+				//Clips response
+				else if (objJson['clips'] != undefined) {
+					this.processClips(objJson['clips'])
+				}
+				//login Response
+				else if (objJson['login'] !== undefined) {
+					this.processLogin(objJson['login'], data.response.headers)
+				}
+				//Poll response
+				else if (source === 'paramget') {
+					if (this.processPollingResponse(objJson, false) > 0) {
+						this.paramGetFailures[param] = 0
+					} else {
+						this.paramGetEmpty(param)
+					}
+				} else if (this.config.polling) {
+					//Polling is active so update the variables
+					this.processPollingResponse(objJson, source === 'poll')
+				}
+			} catch (error) {
+				this.verboseLog('Could not parse ' + source + ' reply: ' + error.message)
+			}
 		}
 	},
 
@@ -263,7 +387,11 @@ module.exports = {
 	},
 
 	processTimecode(fullTimecode) {
-		let timecode = fullTimecode.split(/:|;/)
+		let timecode = String(fullTimecode).split(/:|;|\./)
+		if (timecode.length < 4) {
+			this.verboseLog('Ignoring timecode value "' + fullTimecode + '"')
+			return 0
+		}
 
 		this.state['TC_hours'] = timecode[0]
 		this.state['TC_min'] = timecode[1]
@@ -301,6 +429,7 @@ module.exports = {
 	processConnection(objJson) {
 		this.connectionID = Number(objJson['connectionid'])
 		if (this.connectionID) {
+			this.pollFailures = 0
 			this.updateStatus(InstanceStatus.Ok)
 			this.log('debug', 'Connected')
 			this.doGetClips()
@@ -312,31 +441,7 @@ module.exports = {
 				//Polling is active so update the variables
 				if (objJson['configevents'] != undefined) {
 					//This will pick up initial values on connection
-					for (let item of objJson['configevents']) {
-						if ('eParamID_DisplayTimecode' in item) {
-							this.processTimecode(item['eParamID_DisplayTimecode'])
-						}
-
-						if ('eParamID_TransportCurrentSpeed' in item) {
-							this.processCurrentSpeed(Number(item['eParamID_TransportCurrentSpeed']))
-						}
-
-						if ('eParamID_TransportState' in item) {
-							this.processCurrentState(Number(item['eParamID_TransportState']))
-						}
-
-						if ('eParamID_CurrentClip' in item) {
-							this.state['CurrentClip'] = item['eParamID_CurrentClip']
-						}
-
-						if ('eParamID_CurrentMediaAvailable' in item) {
-							this.state['MediaAvailable'] = item['eParamID_CurrentMediaAvailable'] + '%'
-						}
-
-						if ('eParamID_SysName' in item) {
-							this.state['SystemName'] = item['eParamID_SysName']
-						}
-					}
+					this.processPollingResponse(objJson['configevents'], false)
 				}
 			}
 		} else {
@@ -355,63 +460,95 @@ module.exports = {
 	processClips(clips) {
 		this.availableClips = []
 		for (let clip of clips) {
-			this.availableClips.push({ id: clip['clipname'], label: clip['clipname'] })
+			this.availableClips.push({
+				id: clip['clipname'],
+				label: clip['clipname'],
+			})
 		}
 		this.actions()
 		return 1
 	},
 
-	processPollingResponse(objJson) {
-		//if an array, loop through the array and update variables based on param_id
-		//if not an array, check the name property and update variables based on that
-
+	// Handles the three reply formats seen across Ki Pro models:
+	//  - events:       [{ param_id, str_value, int_value }]       (Ki Pro / Ultra)
+	//  - direct get:   { name, value, value_name }
+	//  - key/value:    [{ "eParamID_X": "value", ... }]           (Ki Pro GO / GO2)
+	// fromEvent: true when the values came from wait_for_config_events
+	processPollingResponse(objJson, fromEvent = true) {
 		if (!Array.isArray(objJson)) {
 			objJson = [objJson]
 		}
 
+		let found = 0
 		for (let item of objJson) {
-			if (item['param_id'] != undefined) {
-				switch (item['param_id']) {
-					case 'eParamID_DisplayTimecode':
-						this.processTimecode(item['str_value'])
-						break
-					case 'eParamID_TransportCurrentSpeed':
-						this.processCurrentSpeed(Number(item['str_value']))
-						break
-					case 'eParamID_TransportState':
-						this.processCurrentState(Number(item['int_value']))
-						break
-					case 'eParamID_MediaState':
-						this.state['MediaState'] = item['str_value']
-						this.checkVariables()
-						this.checkFeedbacks()
-						break
-					case 'eParamID_CurrentClip':
-						this.state['CurrentClip'] = item['str_value']
-						break
-					case 'eParamID_CurrentMediaAvailable':
-						this.state['MediaAvailable'] = item['int_value'] + '%'
-						break
-					case 'eParamID_SysName':
-						this.state['SystemName'] = item['str_value']
-						break
-					case 'eParamID_MediaUpdated':
-						this.doGetClips()
-						break
+			if (!item || typeof item !== 'object') continue
+			try {
+				if (item['param_id'] !== undefined || item['name'] !== undefined) {
+					let id = item['param_id'] !== undefined ? item['param_id'] : item['name']
+					const first = (...vals) => vals.find((v) => v !== undefined && v !== null && v !== '')
+					this.processParam(
+						id,
+						first(item['str_value'], item['value'], item['value_name']),
+						first(item['int_value'], item['value']),
+						fromEvent && item['param_id'] !== undefined,
+					)
+					found++
+				} else {
+					for (let key of Object.keys(item)) {
+						if (key.startsWith('eParamID_')) {
+							this.processParam(key, item[key], item[key], fromEvent)
+							found++
+						}
+					}
 				}
-			}
-
-			if (item['name'] != undefined) {
-				switch (item['name']) {
-					case 'eParamID_MediaState':
-						this.state['MediaState'] = item['value']
-						this.checkVariables()
-						this.checkFeedbacks()
-						break
-				}
+			} catch (error) {
+				this.verboseLog('Could not process item ' + JSON.stringify(item).slice(0, 200) + ': ' + error.message)
 			}
 		}
-		return 1
+		return found
+	},
+
+	processParam(id, str, int, fromEvent) {
+		switch (id) {
+			case 'eParamID_DisplayTimecode': // Ki Pro / Ki Pro Ultra
+			case 'eParamID_TransportTimecode': // Ki Pro GO / GO2
+				// only timecode arriving as an event counts - direct reads keep going until events deliver it
+				if (fromEvent) this.lastTimecodeUpdate = Date.now()
+				if (!/^\d{1,2}[:;.]\d{2}[:;.]\d{2}[:;.]\d{2}$/.test(String(str).trim())) {
+					this.verboseLog('Ignoring ' + id + ' value "' + str + '"')
+					return
+				}
+				// remember which timecode parameter this unit uses, so only that one is read directly
+				this.timecodeParam = id
+				this.processTimecode(String(str).trim())
+				break
+			case 'eParamID_TransportCurrentSpeed':
+				this.processCurrentSpeed(Number(str))
+				break
+			case 'eParamID_TransportState':
+				this.processCurrentState(Number(int))
+				break
+			case 'eParamID_MediaState':
+				this.state['MediaState'] = str
+				this.checkVariables()
+				this.checkFeedbacks()
+				break
+			case 'eParamID_CurrentClip':
+				this.state['CurrentClip'] = str
+				this.checkVariables()
+				break
+			case 'eParamID_CurrentMediaAvailable':
+				this.state['MediaAvailable'] = int + '%'
+				this.checkVariables()
+				break
+			case 'eParamID_SysName':
+				this.state['SystemName'] = str
+				this.checkVariables()
+				break
+			case 'eParamID_MediaUpdated':
+				if (fromEvent) this.doGetClips()
+				break
+		}
 	},
 
 	doCommand(cmd) {
@@ -423,21 +560,21 @@ module.exports = {
 			args.headers['Cookie'] = this.authToken
 		}
 
-		let client = new Client()
+		let client = this.newClient('command')
 
 		client
 			.get(
 				'http://' + this.config.host + '/config?action=set&paramid=eParamID_' + cmd,
 				args,
 				function (data, response) {
-					this.handleReply(null, { data: data, response: response })
-				}.bind(this)
+					this.handleReply(null, { data: data, response: response }, 'command')
+				}.bind(this),
 			)
 			.on(
 				'error',
 				function (error) {
-					this.handleReply(true, { error: error })
-				}.bind(this)
+					this.handleReply(true, { error: error }, 'command')
+				}.bind(this),
 			)
 	},
 
@@ -453,21 +590,21 @@ module.exports = {
 				args.headers['Cookie'] = this.authToken
 			}
 
-			let client = new Client()
+			let client = this.newClient('connect')
 
 			client
 				.get(
 					'http://' + this.config.host + '/json?action=connect&configid=0',
 					args,
 					function (data, response) {
-						this.handleReply(null, { data: data, response: response })
-					}.bind(this)
+						this.handleReply(null, { data: data, response: response }, 'connect')
+					}.bind(this),
 				)
 				.on(
 					'error',
 					function (error) {
-						this.handleReply(true, { error: error })
-					}.bind(this)
+						this.handleReply(true, { error: error }, 'connect')
+					}.bind(this),
 				)
 		}
 	},
@@ -481,39 +618,37 @@ module.exports = {
 			args.headers['Cookie'] = this.authToken
 		}
 
-		let client = new Client()
+		let client = this.newClient('clips')
 
 		client
 			.get(
 				'http://' + this.config.host + '/clips?action=get_clips',
 				args,
 				function (data, response) {
-					this.handleReply(null, { data: data, response: response })
-				}.bind(this)
+					this.handleReply(null, { data: data, response: response }, 'clips')
+				}.bind(this),
 			)
 			.on(
 				'error',
 				function (error) {
-					this.handleReply(true, { error: error })
-				}.bind(this)
+					this.handleReply(true, { error: error }, 'clips')
+				}.bind(this),
 			)
 	},
 
 	doRequestUpdate() {
-		if (!this.waiting) {
+		let args = {
+			headers: {},
+		}
+
+		if (this.authenticated) {
+			args.headers['Cookie'] = this.authToken
+		}
+
+		if (!this.waiting && !this.eventPollDisabled) {
 			this.waiting = true
 
-			let args = {
-				headers: {},
-			}
-
-			if (this.authenticated) {
-				args.headers['Cookie'] = this.authToken
-			}
-
-			let client = new Client()
-
-			client
+			this.newClient('poll')
 				.get(
 					'http://' +
 						this.config.host +
@@ -521,31 +656,52 @@ module.exports = {
 						this.connectionID,
 					args,
 					function (data, response) {
-						this.handleReply(null, { data: data, response: response })
-					}.bind(this)
+						this.handleReply(null, { data: data, response: response }, 'poll')
+					}.bind(this),
 				)
 				.on(
 					'error',
 					function (error) {
-						this.handleReply(true, { error: error })
-					}.bind(this)
-				)
-
-			//also get mediastate
-			client
-				.get(
-					'http://' + this.config.host + '/json?action=get&paramid=eParamID_MediaState',
-					args,
-					function (data, response) {
-						this.handleReply(null, { data: data, response: response })
-					}.bind(this)
-				)
-				.on(
-					'error',
-					function (error) {
-						this.handleReply(true, { error: error })
-					}.bind(this)
+						this.handleReply(true, { error: error }, 'poll')
+					}.bind(this),
 				)
 		}
+
+		if (!this.config.polling) return
+
+		// Direct reads, for units that don't deliver everything as events (e.g. Ki Pro GO)
+		let params = ['eParamID_MediaState']
+		let tcStale = !this.lastTimecodeUpdate || Date.now() - this.lastTimecodeUpdate > 1000
+		if (this.eventPollDisabled || tcStale) {
+			if (this.timecodeParam) params.push(this.timecodeParam)
+			else params.push('eParamID_DisplayTimecode', 'eParamID_TransportTimecode')
+			params.push('eParamID_TransportState')
+		}
+		if (this.eventPollDisabled) params.push('eParamID_CurrentClip')
+		for (let param of params) {
+			this.doParamGet(param, args)
+		}
+	},
+
+	doParamGet(param, args) {
+		if (this.paramGetDisabled[param] || this.paramGetInFlight[param]) return
+		this.paramGetInFlight[param] = true
+		const done = () => (this.paramGetInFlight[param] = false)
+		this.newClient('paramget', done, param)
+			.get(
+				'http://' + this.config.host + '/json?action=get&paramid=' + param,
+				args,
+				function (data, response) {
+					done()
+					this.handleReply(null, { data: data, response: response }, 'paramget', param)
+				}.bind(this),
+			)
+			.on(
+				'error',
+				function (error) {
+					done()
+					this.handleReply(true, { error: error }, 'paramget', param)
+				}.bind(this),
+			)
 	},
 }
