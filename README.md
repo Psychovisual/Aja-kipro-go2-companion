@@ -3,7 +3,7 @@
 A patched build of the official [companion-module-aja-kipro](https://github.com/bitfocus/companion-module-aja-kipro) (v3.5.0) that works properly with the **AJA Ki Pro GO and GO2**, while staying compatible with the Ki Pro and Ki Pro Ultra.
 
 ## Why this exists
-
+to fix the buggy default module
 With the stock module, a Ki Pro GO/GO2:
 
 - **Flips between OK (green) and error (red) every few seconds.** The module dropped the whole connection whenever a single poll request was rejected, reconnected 5 s later, and failed again on the next poll. Commands still went through, but the status was almost always red.
