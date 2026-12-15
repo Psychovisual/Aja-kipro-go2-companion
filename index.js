@@ -70,6 +70,7 @@ class AjaKiProInstance extends InstanceBase {
 		// reset Ki Pro GO tolerance state
 		this.waiting = false
 		this.pollFailures = 0
+		this.connectFailures = 0
 		this.quietReconnects = 0
 		this.paramGetFailures = {}
 		this.paramGetDisabled = {}

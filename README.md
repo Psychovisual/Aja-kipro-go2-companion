@@ -23,6 +23,9 @@ With the stock module, a Ki Pro GO/GO2:
 - **Direct reads**
   - If timecode or transport state doesn't arrive as events, they are read directly every poll cycle.
   - A parameter the unit doesn't have (empty `{}` reply) is dropped after 3 tries, with an info line in the log.
+- **Connection resets**
+  - Every request uses a fresh connection. Node 22 keeps HTTP connections open for reuse by default, and the Ki Pro's web server resets reused ones (`ECONNRESET`).
+  - A failed connect is retried quietly; the status turns red only after 3 failures in a row. During an outage the error is reported once rather than every 5 s.
 - **Robustness**
   - A rejected command, or a malformed reply, no longer drops the connection or crashes the module.
   - Each reply item is processed on its own, so one odd item can't stop the rest.

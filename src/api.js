@@ -1,6 +1,12 @@
 const { InstanceStatus } = require('@companion-module/base')
 
 const Client = require('node-rest-client').Client
+const http = require('http')
+
+// Since Node 19 the default HTTP agent keeps connections open for reuse. The Ki Pro's small
+// web server closes idle connections on its side, so reusing one fails with ECONNRESET.
+// Use a dedicated agent that opens a fresh connection for every request.
+const kiproAgent = new http.Agent({ keepAlive: false, maxSockets: 4 })
 
 module.exports = {
 	startConnectTimer() {
@@ -104,11 +110,13 @@ module.exports = {
 	// How many poll failures in a row before the connection is treated as lost
 	// (original module dropped the connection on the first failure)
 	maxPollFailures: 3,
+	// How many connect/auth failures in a row before the status turns red
+	maxConnectFailures: 3,
 	// How many failed direct reads of one parameter before it is no longer polled
 	maxParamGetFailures: 3,
 
 	newClient(source, onDone, param = '') {
-		let client = new Client()
+		let client = new Client({ connection: { agent: kiproAgent } })
 		// parse errors (invalid JSON etc.) are emitted on the Client, not on the request
 		client.on(
 			'error',
@@ -136,9 +144,17 @@ module.exports = {
 		}
 	},
 
-	dropConnection(reason) {
-		this.log('error', 'Connection to KiPro lost: ' + reason)
-		this.updateStatus(InstanceStatus.ConnectionFailure, reason)
+	// mode: 'error' = report and turn red, 'quiet' = reconnect without turning red,
+	// 'silent' = still down, keep retrying without repeating the error every 5 s
+	dropConnection(reason, mode = 'error') {
+		if (mode === 'quiet') {
+			this.log('warn', 'KiPro request failed: ' + reason + ' - reconnecting')
+		} else if (mode === 'silent') {
+			this.log('debug', 'Still no answer from KiPro: ' + reason)
+		} else {
+			this.log('error', 'Connection to KiPro lost: ' + reason)
+			this.updateStatus(InstanceStatus.ConnectionFailure, reason)
+		}
 		this.authenticated = false
 		this.authToken = ''
 		this.connectionID = 0
@@ -240,8 +256,14 @@ module.exports = {
 					return
 
 				default:
-					// connect / auth failures really mean we're not connected
-					this.dropConnection(source + ' failed (' + failure + ')')
+					// connect / auth failure. A single reset or timeout is usually the Ki Pro's web
+					// server dropping one request, so retry quietly and only show an error after 3 in a row.
+					this.connectFailures = (this.connectFailures || 0) + 1
+					let n = this.connectFailures
+					this.dropConnection(
+						source + ' failed (' + failure + ')',
+						n < this.maxConnectFailures ? 'quiet' : n === this.maxConnectFailures ? 'error' : 'silent',
+					)
 					return
 			}
 		}
@@ -430,6 +452,7 @@ module.exports = {
 		this.connectionID = Number(objJson['connectionid'])
 		if (this.connectionID) {
 			this.pollFailures = 0
+			this.connectFailures = 0
 			this.updateStatus(InstanceStatus.Ok)
 			this.log('debug', 'Connected')
 			this.doGetClips()
