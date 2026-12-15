@@ -24,8 +24,9 @@ With the stock module, a Ki Pro GO/GO2:
   - If timecode or transport state doesn't arrive as events, they are read directly every poll cycle.
   - A parameter the unit doesn't have (empty `{}` reply) is dropped after 3 tries, with an info line in the log.
 - **Connection resets**
-  - Every request uses a fresh connection. Node 22 keeps HTTP connections open for reuse by default, and the Ki Pro's web server resets reused ones (`ECONNRESET`).
-  - A failed connect is retried quietly; the status turns red only after 3 failures in a row. During an outage the error is reported once rather than every 5 s.
+  - Requests go to the Ki Pro one at a time, each on its own new connection, with a 3 s timeout. Its small web server resets connections when it gets several at once or when one is reused, which Node 22 does by default.
+  - The status turns red only when nothing has answered for 5 s (or 3 poll intervals, if longer). A single reset or timeout is retried quietly.
+  - A failed connect is retried quietly; red only after 3 in a row. During an outage the error is reported once rather than every 5 s.
 - **Robustness**
   - A rejected command, or a malformed reply, no longer drops the connection or crashes the module.
   - Each reply item is processed on its own, so one odd item can't stop the rest.

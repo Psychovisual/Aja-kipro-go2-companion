@@ -1,12 +1,6 @@
 const { InstanceStatus } = require('@companion-module/base')
 
-const Client = require('node-rest-client').Client
-const http = require('http')
-
-// Since Node 19 the default HTTP agent keeps connections open for reuse. The Ki Pro's small
-// web server closes idle connections on its side, so reusing one fails with ECONNRESET.
-// Use a dedicated agent that opens a fresh connection for every request.
-const kiproAgent = new http.Agent({ keepAlive: false, maxSockets: 4 })
+const { KiproClient } = require('./httpClient')
 
 module.exports = {
 	startConnectTimer() {
@@ -115,17 +109,13 @@ module.exports = {
 	// How many failed direct reads of one parameter before it is no longer polled
 	maxParamGetFailures: 3,
 
-	newClient(source, onDone, param = '') {
-		let client = new Client({ connection: { agent: kiproAgent } })
-		// parse errors (invalid JSON etc.) are emitted on the Client, not on the request
-		client.on(
-			'error',
-			function (error) {
-				if (onDone) onDone()
-				this.handleReply(true, { error: { code: 'BAD_RESPONSE', message: String(error).slice(0, 120) } }, source, param)
-			}.bind(this),
-		)
-		return client
+	newClient() {
+		return new KiproClient()
+	},
+
+	// How long without any successful reply before a failing unit is shown as lost
+	lostAfterMs() {
+		return Math.max(5000, 3 * (Number(this.config.pollingRate) || 0))
 	},
 
 	// The unit answered a direct read with no value (e.g. {}): it doesn't have that parameter
@@ -225,13 +215,21 @@ module.exports = {
 				case 'poll':
 					this.waiting = false
 					this.pollFailures = (this.pollFailures || 0) + 1
-					if (this.pollFailures < this.maxPollFailures) {
-						this.log('warn', 'Poll failed (' + failure + '), ' + this.pollFailures + '/' + this.maxPollFailures)
+					let answered = !err || data.error.code === 'BAD_RESPONSE'
+					if (!answered) {
+						// No answer at all. Single resets/timeouts happen on the Ki Pro, so only treat it as
+						// lost once nothing has answered for a while (and at least a few polls failed).
+						let sinceGood = Date.now() - (this.lastGoodReply || 0)
+						if (this.pollFailures < this.maxPollFailures || sinceGood < this.lostAfterMs()) {
+							if (this.pollFailures === 1) this.log('warn', 'Poll failed (' + failure + '), retrying')
+							else this.log('debug', 'Poll failed (' + failure + ') x' + this.pollFailures)
+							return
+						}
+						this.dropConnection('no answer for ' + Math.round(sinceGood / 1000) + ' s (' + failure + ')')
 						return
 					}
-					if (err && data.error.code !== 'BAD_RESPONSE') {
-						// No answer at all from the unit: it really is unreachable
-						this.dropConnection('poll failed ' + this.pollFailures + 'x (' + failure + ')')
+					if (this.pollFailures < this.maxPollFailures) {
+						this.log('warn', 'Poll rejected (' + failure + '), ' + this.pollFailures + '/' + this.maxPollFailures)
 						return
 					}
 					// The unit answered, it just rejected the event request. It is still reachable,
@@ -269,6 +267,7 @@ module.exports = {
 		}
 
 		// Successful reply
+		this.lastGoodReply = Date.now()
 		if (source === 'poll') {
 			this.pollFailures = 0
 			this.quietReconnects = 0
